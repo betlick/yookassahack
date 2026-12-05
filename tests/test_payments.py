@@ -84,3 +84,56 @@ def test_reservation_rejects_another_order_for_same_guest(order):
     assert db.reserve_payment(order, False)
     another = db.get_draft(order["tg_id"])
     assert not db.reserve_payment(another, False)
+
+
+@pytest.mark.parametrize(
+    ("final_status", "expected_order_status"),
+    [("succeeded", "refunded"), ("canceled", "paid")],
+)
+def test_pending_refund_updates_order_after_yookassa_confirmation(
+    order, monkeypatch, final_status, expected_order_status,
+):
+    order_id = order["id"]
+    db.set_status(order_id, "paid", payment_id="test-payment")
+
+    class RefundsMCP:
+        refund_status = None
+        creates = 0
+
+        async def call(self, tool, args):
+            if tool == "get_payment":
+                assert args == {"id": "test-payment"}
+                return {"id": "test-payment", "status": "succeeded", "amount": {"value": "270.00", "currency": "RUB"}}
+            if tool == "get_refunds":
+                assert args == {"payment_id": "test-payment"}
+                return {"items": [{
+                    "id": "test-refund", "status": self.refund_status,
+                    "amount": {"value": "270.00", "currency": "RUB"},
+                }] if self.refund_status else []}
+            assert tool == "create_refund"
+            self.creates += 1
+            self.refund_status = "pending"
+            return {"id": "test-refund", "status": "pending", "amount": args["amount"]}
+
+    mcp = RefundsMCP()
+    monkeypatch.setattr(payments, "yk", mcp)
+
+    async def verify():
+        assert (await payments.refund_order(order_id))["status"] == "pending"
+        assert db.refunds_for(order_id)[0]["status"] == "pending"
+        assert db.get_order(order_id)["status"] == "paid"
+        with pytest.raises(payments.PaymentError, match="возврат в обработке"):
+            await payments.refund_order(order_id)
+        assert mcp.creates == 1
+
+        await payments.reconcile_pending_refunds()
+        assert db.refunds_for(order_id)[0]["status"] == "pending"
+        assert db.get_order(order_id)["status"] == "paid"
+
+        mcp.refund_status = final_status
+        await payments.reconcile_pending_refunds()
+        assert db.refunds_for(order_id)[0]["status"] == final_status
+        assert db.get_order(order_id)["status"] == expected_order_status
+        assert db.orders_with_pending_refunds() == []
+
+    asyncio.run(verify())

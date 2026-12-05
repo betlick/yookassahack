@@ -104,7 +104,13 @@ async def cancel(cb: CallbackQuery) -> None:
         await cb.message.answer("Этот заказ уже готовится — обратитесь к бариста.")
         return
     try:
-        await agent.refund_order(order_id, reason="Отмена гостем до приготовления")
+        refund = await agent.refund_order(order_id, reason="Отмена гостем до приготовления")
+        if refund["status"] == "pending":
+            await cb.message.answer("Возврат отправлен в ЮKassa и пока обрабатывается.")
+            return
+        if refund["status"] == "canceled":
+            await cb.message.answer("ЮKassa отклонила возврат. Обратитесь к бариста.")
+            return
         await cb.message.answer("Заказ отменён, деньги вернутся на карту.")
         if config.BARISTA_CHAT_ID:
             await bot.send_message(config.BARISTA_CHAT_ID, f"Заказ №{order_id} отменён гостем.")
