@@ -1,0 +1,159 @@
+"""SQLite: гости, заказы, возвраты. Простые синхронные функции — нагрузка у кофейни маленькая."""
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timezone
+from typing import Any
+
+import config
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS guests (
+    tg_id INTEGER PRIMARY KEY,
+    name TEXT,
+    phone TEXT,
+    email TEXT,
+    payment_method_id TEXT,
+    usual_order_json TEXT,
+    card_consent_at TEXT
+);
+CREATE TABLE IF NOT EXISTS orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tg_id INTEGER NOT NULL REFERENCES guests(tg_id),
+    items_json TEXT NOT NULL DEFAULT '[]',
+    total TEXT NOT NULL DEFAULT '0.00',
+    pickup_time TEXT,
+    status TEXT NOT NULL DEFAULT 'draft',
+    payment_id TEXT UNIQUE,
+    save_card INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    paid_at TEXT
+);
+CREATE INDEX IF NOT EXISTS orders_status ON orders(status);
+CREATE INDEX IF NOT EXISTS orders_tg ON orders(tg_id, status);
+CREATE TABLE IF NOT EXISTS refunds (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id INTEGER NOT NULL REFERENCES orders(id),
+    refund_id TEXT UNIQUE,
+    amount TEXT NOT NULL,
+    items_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+"""
+
+# Статусы заказа: draft → awaiting_payment → paid → preparing → ready → done
+# Побочные: expired, canceled, refunded, partially_refunded
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(config.DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def init() -> None:
+    with _conn() as c:
+        c.executescript(SCHEMA)
+
+
+def _order(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    d = dict(row)
+    d["items"] = json.loads(d.pop("items_json"))
+    return d
+
+
+# --- гости -----------------------------------------------------------------
+
+def get_or_create_guest(tg_id: int, name: str = "") -> dict[str, Any]:
+    with _conn() as c:
+        c.execute("INSERT OR IGNORE INTO guests(tg_id, name) VALUES (?, ?)", (tg_id, name))
+        return dict(c.execute("SELECT * FROM guests WHERE tg_id = ?", (tg_id,)).fetchone())
+
+
+def update_guest(tg_id: int, **fields: Any) -> None:
+    if not fields:
+        return
+    cols = ", ".join(f"{k} = ?" for k in fields)
+    with _conn() as c:
+        c.execute(f"UPDATE guests SET {cols} WHERE tg_id = ?", (*fields.values(), tg_id))
+
+
+# --- заказы ----------------------------------------------------------------
+
+def get_draft(tg_id: int) -> dict[str, Any]:
+    """Текущая корзина гостя (заказ в статусе draft). Создаётся при первом обращении."""
+    with _conn() as c:
+        c.execute("INSERT OR IGNORE INTO guests(tg_id) VALUES (?)", (tg_id,))
+        row = c.execute(
+            "SELECT * FROM orders WHERE tg_id = ? AND status = 'draft' ORDER BY id DESC LIMIT 1", (tg_id,)
+        ).fetchone()
+        if row is None:
+            c.execute("INSERT INTO orders(tg_id, created_at) VALUES (?, ?)", (tg_id, now()))
+            row = c.execute("SELECT * FROM orders WHERE id = last_insert_rowid()").fetchone()
+        return _order(row)
+
+
+def save_cart(order_id: int, items: list[dict], total: str, pickup_time: str | None) -> None:
+    with _conn() as c:
+        c.execute(
+            "UPDATE orders SET items_json = ?, total = ?, pickup_time = ? WHERE id = ? AND status = 'draft'",
+            (json.dumps(items, ensure_ascii=False), total, pickup_time, order_id),
+        )
+
+
+def get_order(order_id: int) -> dict[str, Any] | None:
+    with _conn() as c:
+        return _order(c.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone())
+
+
+def last_active_order(tg_id: int) -> dict[str, Any] | None:
+    with _conn() as c:
+        return _order(
+            c.execute(
+                "SELECT * FROM orders WHERE tg_id = ? AND status != 'draft' ORDER BY id DESC LIMIT 1", (tg_id,)
+            ).fetchone()
+        )
+
+
+def orders_by_status(*statuses: str) -> list[dict[str, Any]]:
+    marks = ",".join("?" for _ in statuses)
+    with _conn() as c:
+        rows = c.execute(f"SELECT * FROM orders WHERE status IN ({marks}) ORDER BY id", statuses).fetchall()
+        return [_order(r) for r in rows]
+
+
+def set_status(order_id: int, status: str, expected: tuple[str, ...] | None = None, **fields: Any) -> bool:
+    """Смена статуса. expected — из каких статусов разрешён переход (защита от гонок)."""
+    sets = ", ".join(["status = ?"] + [f"{k} = ?" for k in fields])
+    params: list[Any] = [status, *fields.values(), order_id]
+    sql = f"UPDATE orders SET {sets} WHERE id = ?"
+    if expected:
+        sql += f" AND status IN ({','.join('?' for _ in expected)})"
+        params += list(expected)
+    with _conn() as c:
+        return c.execute(sql, params).rowcount == 1
+
+
+# --- возвраты --------------------------------------------------------------
+
+def add_refund(order_id: int, refund_id: str, amount: str, items: list[dict], status: str) -> None:
+    with _conn() as c:
+        c.execute(
+            "INSERT INTO refunds(order_id, refund_id, amount, items_json, status, created_at) VALUES (?,?,?,?,?,?)",
+            (order_id, refund_id, amount, json.dumps(items, ensure_ascii=False), status, now()),
+        )
+
+
+def refunds_for(order_id: int) -> list[dict[str, Any]]:
+    with _conn() as c:
+        rows = c.execute("SELECT * FROM refunds WHERE order_id = ?", (order_id,)).fetchall()
+        return [dict(r) for r in rows]

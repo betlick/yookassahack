@@ -1,0 +1,33 @@
+{
+  "cafe": {
+    "name": "Зерно у метро",
+    "open": "07:30",
+    "close": "21:00",
+    "prep_minutes": 7,
+    "tax_system_code": 2,
+    "refund_rule": "Гость может отменить заказ до начала приготовления — полный возврат. Если позиции нет — частичный возврат. После начала приготовления — только через бариста."
+  },
+  "items": [
+    {"id": "cap_s", "name": "Капучино 0,3 л", "category": "кофе", "price": 220, "vat_code": 1, "payment_subject": "commodity",
+     "options": {"milk": {"обычное": 0, "овсяное": 50, "кокосовое": 50}},
+     "aliases": ["капучино", "капуч", "cappuccino"]},
+    {"id": "cap_l", "name": "Капучино 0,4 л", "category": "кофе", "price": 260, "vat_code": 1, "payment_subject": "commodity",
+     "options": {"milk": {"обычное": 0, "овсяное": 50, "кокосовое": 50}},
+     "aliases": ["большой капучино"]},
+    {"id": "latte_l", "name": "Латте 0,4 л", "category": "кофе", "price": 270, "vat_code": 1, "payment_subject": "commodity",
+     "options": {"milk": {"обычное": 0, "овсяное": 50, "кокосовое": 50}, "syrup": {"без сиропа": 0, "ваниль": 40, "карамель": 40}},
+     "aliases": ["латте", "латтеха", "latte"]},
+    {"id": "americano", "name": "Американо 0,3 л", "category": "кофе", "price": 180, "vat_code": 1, "payment_subject": "commodity",
+     "aliases": ["американо", "americano"]},
+    {"id": "espresso", "name": "Эспрессо", "category": "кофе", "price": 140, "vat_code": 1, "payment_subject": "commodity",
+     "aliases": ["эспрессо", "экспрессо"]},
+    {"id": "tea", "name": "Чай чёрный 0,4 л", "category": "чай", "price": 150, "vat_code": 1, "payment_subject": "commodity",
+     "aliases": ["чай", "чёрный чай"]},
+    {"id": "croissant", "name": "Круассан сливочный", "category": "выпечка", "price": 180, "vat_code": 1, "payment_subject": "commodity",
+     "aliases": ["круассан", "круасан"]},
+    {"id": "cinnabon", "name": "Булочка с корицей", "category": "выпечка", "price": 190, "vat_code": 1, "payment_subject": "commodity",
+     "aliases": ["синнабон", "булочка с корицей"]},
+    {"id": "sandwich", "name": "Сэндвич с курицей", "category": "еда", "price": 320, "vat_code": 1, "payment_subject": "commodity",
+     "aliases": ["сэндвич", "бутерброд"]}
+  ]
+}
