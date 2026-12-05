@@ -17,6 +17,7 @@ from aiogram.types import (
 import agent
 import config
 import db
+from agent.yk_mcp import YooKassaMCPError
 
 dp = Dispatcher()
 bot: Bot
@@ -75,14 +76,25 @@ async def pay(cb: CallbackQuery) -> None:
     if not (guest.get("phone") or guest.get("email")):
         await cb.answer("Сначала поделитесь номером — на него придёт чек", show_alert=True)
         return
-    await cb.message.edit_reply_markup(reply_markup=None)  # кнопка срабатывает один раз
+    await cb.answer()
     try:
         link = await agent.pay_order(int(order_id), save_card=save == "1")
     except agent.PaymentError as exc:
         await cb.message.answer(str(exc))
         return
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Перейти к оплате", url=link.url)]]) if link.url else None
+    except YooKassaMCPError:
+        await cb.message.answer("ЮKassa сейчас не отвечает. Нажмите «Оплатить» ещё раз, чтобы проверить платёж.")
+        return
+    if not link.url:
+        if link.status == "succeeded":
+            await cb.message.answer("ЮKassa уже подтвердила оплату.")
+            await cb.message.edit_reply_markup(reply_markup=None)
+        else:
+            await cb.message.answer("Ссылка пока недоступна. Нажмите «Оплатить» ещё раз, чтобы проверить платёж.")
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Перейти к оплате", url=link.url)]])
     await cb.message.answer("Ссылка на оплату. После оплаты я сразу передам заказ бариста.", reply_markup=kb)
+    await cb.message.edit_reply_markup(reply_markup=None)
 
 
 @dp.callback_query(F.data.startswith("usual:"))
