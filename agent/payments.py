@@ -6,8 +6,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import config
@@ -40,11 +39,30 @@ def _confirmation_url(data: dict[str, Any]) -> str | None:
     return conf.get("confirmation_url") or data.get("confirmation_url") or data.get("payment_url")
 
 
+def _payment_description(order_id: int) -> str:
+    return f"Заказ №{order_id} — {menu.cafe()['name']}"[:128]
+
+
+def validate_payment(data: dict[str, Any], order: dict[str, Any]) -> None:
+    payment_id = data.get("id")
+    if not isinstance(payment_id, str) or not payment_id:
+        raise PaymentError("ЮKassa не вернула ID платежа")
+    if order["payment_id"] and payment_id != order["payment_id"]:
+        raise PaymentError("ЮKassa вернула другой ID платежа")
+    amount = data.get("amount") or {}
+    try:
+        if amount.get("currency") == "RUB" and Decimal(amount["value"]) == Decimal(order["total"]):
+            return
+    except (InvalidOperation, KeyError, TypeError):
+        pass
+    raise PaymentError("Сумма или валюта платежа не совпала с заказом")
+
+
 async def _payment_args(order: dict[str, Any], guest: dict[str, Any], **extra: Any) -> dict[str, Any]:
     """Аргументы create_payment. Отбрасываем то, чего нет в схеме инструмента (см. tools/list)."""
     args: dict[str, Any] = {
         "amount": _money(order["total"]),
-        "description": f"Заказ №{order['id']} — {menu.cafe()['name']}",
+        "description": _payment_description(order["id"]),
         "receipt": build_receipt(order["items"], guest, order["total"]),
         "metadata": {"order_id": str(order["id"])},
         **extra,
@@ -62,67 +80,80 @@ async def _payment_args(order: dict[str, Any], guest: dict[str, Any], **extra: A
     return args
 
 
-async def _find_existing_payment(order_id: int) -> dict[str, Any] | None:
-    """После сбоя с неизвестным исходом ищем, не создался ли платёж, прежде чем создавать заново."""
-    since = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
-    data = await yk.call("get_payments_list", {"created_at_gte": since, "limit": 100})
-    for p in data.get("items", []):
-        if (p.get("metadata") or {}).get("order_id") == str(order_id) or f"№{order_id} " in (p.get("description") or ""):
-            return p
-    return None
+async def _find_existing_payment(order: dict[str, Any]) -> dict[str, Any] | None:
+    """Ищем ранее созданный платёж по точному описанию и сумме."""
+    order_id = order["id"]
+    filters = {"created_at_gte": order["created_at"], "limit": 100}
+    while True:
+        page = await yk.call("get_payments", filters)
+        for payment in page.get("items", []):
+            if payment.get("description") == _payment_description(order_id):
+                validate_payment(payment, order)
+                return payment
+        cursor = page.get("next_cursor")
+        if not cursor or cursor == filters.get("cursor"):
+            return None
+        filters["cursor"] = cursor
+
+
+def _save_payment(order: dict[str, Any], payment: dict[str, Any]) -> PaymentLink:
+    validate_payment(payment, order)
+    db.set_status(order["id"], "awaiting_payment", expected=("awaiting_payment",), payment_id=payment["id"])
+    return PaymentLink(order["id"], payment["id"], _confirmation_url(payment), payment.get("status", "pending"))
+
+
+async def _existing_payment(order: dict[str, Any]) -> PaymentLink:
+    if order["payment_id"]:
+        payment = await yk.call("get_payment", {"id": order["payment_id"]})
+        validate_payment(payment, order)
+        return PaymentLink(order["id"], order["payment_id"], _confirmation_url(payment), payment.get("status", ""))
+    payment = await _find_existing_payment(order)
+    if payment is not None:
+        return _save_payment(order, payment)
+    raise PaymentError("Исход создания платежа ещё неизвестен. Повторное списание не выполнялось.")
+
+
+async def _start_payment(order: dict[str, Any], guest: dict[str, Any], save_card: bool, **extra: Any) -> PaymentLink:
+    args = await _payment_args(order, guest, **extra)
+    if not db.reserve_payment(order, save_card):
+        raise PaymentError("Корзина изменилась или у гостя уже есть платёж в ожидании")
+    try:
+        data = await yk.call("create_payment", args)
+    except YooKassaMCPError:
+        # После сбоя создание могло успеть завершиться. Поиск только читает данные.
+        return await _existing_payment(order)
+    return _save_payment(order, data)
 
 
 async def pay_order(order_id: int, save_card: bool = False) -> PaymentLink:
-    """Создать платёж по корзине и вернуть ссылку на оплату. Повторный вызов не создаёт второй платёж."""
+    """Создать платёж с чеком либо вернуть результат уже сделанной попытки."""
     order = db.get_order(order_id)
     if order is None:
         raise PaymentError("Заказ не найден")
-    if order["status"] == "awaiting_payment" and order["payment_id"]:
-        current = await yk.call("get_payment", {"payment_id": order["payment_id"]})
-        return PaymentLink(order_id, order["payment_id"], _confirmation_url(current), current.get("status", ""))
+    if order["status"] == "awaiting_payment":
+        return await _existing_payment(order)
     if order["status"] != "draft" or not order["items"]:
         raise PaymentError("Корзина пуста или заказ уже оплачен")
     if not order["pickup_time"]:
         raise PaymentError("Не указано время выдачи")
     guest = db.get_or_create_guest(order["tg_id"])
-
-    # Сначала переводим заказ в ожидание — второй параллельный клик сюда уже не пройдёт.
-    if not db.set_status(order_id, "awaiting_payment", expected=("draft",), save_card=int(save_card)):
-        raise PaymentError("Оплата по этому заказу уже создаётся")
-
     extra = {"save_payment_method": "optional"} if save_card else {}
-    try:
-        data = await yk.call("create_payment", await _payment_args(order, guest, **extra))
-    except YooKassaMCPError:
-        db.set_status(order_id, "draft", expected=("awaiting_payment",))  # сервер явно отказал
-        raise
-    except Exception:
-        data = await _find_existing_payment(order_id)  # исход неизвестен
-        if data is None:
-            db.set_status(order_id, "draft", expected=("awaiting_payment",))
-            raise
-    db.set_status(order_id, "awaiting_payment", payment_id=data["id"])
-    return PaymentLink(order_id, data["id"], _confirmation_url(data), data.get("status", "pending"))
+    return await _start_payment(order, guest, save_card, **extra)
 
 
 async def charge_usual(tg_id: int, order_id: int) -> PaymentLink:
-    """Автоплатёж сохранённой картой. Вызывать только после нажатия гостем «Подтвердить»."""
+    """Автоплатёж после нажатия гостем «Подтвердить»."""
+    order = db.get_order(order_id)
+    if order is None or order["tg_id"] != tg_id:
+        raise PaymentError("Заказ недоступен для оплаты")
+    if order["status"] == "awaiting_payment":
+        return await _existing_payment(order)
+    if order["status"] != "draft" or not order["items"] or not order["pickup_time"]:
+        raise PaymentError("Заказ недоступен для оплаты")
     guest = db.get_or_create_guest(tg_id)
     if not guest.get("payment_method_id"):
         raise PaymentError("Карта не сохранена — оплатите по ссылке")
-    order = db.get_order(order_id)
-    if order is None or order["tg_id"] != tg_id or order["status"] != "draft":
-        raise PaymentError("Заказ недоступен для оплаты")
-    if not db.set_status(order_id, "awaiting_payment", expected=("draft",)):
-        raise PaymentError("Оплата по этому заказу уже создаётся")
-    args = await _payment_args(order, guest, payment_method_id=guest["payment_method_id"])
-    try:
-        data = await yk.call("create_payment", args)
-    except Exception:
-        db.set_status(order_id, "draft", expected=("awaiting_payment",))
-        raise
-    db.set_status(order_id, "awaiting_payment", payment_id=data["id"])
-    return PaymentLink(order_id, data["id"], None, data.get("status", "pending"))
+    return await _start_payment(order, guest, False, payment_method_id=guest["payment_method_id"])
 
 
 async def refund_order(order_id: int, item_ids: list[str] | None = None, reason: str = "") -> dict[str, Any]:
@@ -133,11 +164,12 @@ async def refund_order(order_id: int, item_ids: list[str] | None = None, reason:
     if order["status"] not in ("paid", "preparing", "ready", "partially_refunded"):
         raise PaymentError("Возврат по этому заказу недоступен")
 
-    payment = await yk.call("get_payment", {"payment_id": order["payment_id"]})
+    payment = await yk.call("get_payment", {"id": order["payment_id"]})
+    validate_payment(payment, order)
     if payment.get("status") != "succeeded":
         raise PaymentError("Платёж ещё не завершён")
 
-    refunded = await yk.call("get_refunds_list", {"payment_id": order["payment_id"]})
+    refunded = await yk.call("get_refunds", {"payment_id": order["payment_id"]})
     already = sum(
         Decimal(r["amount"]["value"]) for r in refunded.get("items", []) if r.get("status") != "canceled"
     )

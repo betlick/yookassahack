@@ -91,8 +91,8 @@ OWNER_TOOLS = [
         },
     }
     for name, desc in (
-        ("get_payments_list", "Список платежей ЮKassa за период (с пагинацией через cursor)."),
-        ("get_refunds_list", "Список возвратов ЮKassa за период (с пагинацией через cursor)."),
+        ("get_payments", "Список платежей ЮKassa за период (с пагинацией через cursor)."),
+        ("get_refunds", "Список возвратов ЮKassa за период (с пагинацией через cursor)."),
     )
 ]
 
