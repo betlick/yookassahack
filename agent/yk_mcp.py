@@ -1,147 +1,113 @@
-"""Клиент MCP-сервера ЮKassa (версия для хакатона).
-
-Одна долгоживущая сессия на процесс. Каждый вызов пишется в logs/mcp.log
-без персональных данных — эти строки потом идут в презентацию.
-"""
-from __future__ import annotations
-
 import asyncio
 import json
 import logging
-import time
-from contextlib import AsyncExitStack
-from typing import Any
-
-from mcp import ClientSession
+from contextlib import asynccontextmanager
+from time import monotonic
 
 import config
 
-log = logging.getLogger("mcp")
 
-# Поля, которые не пишем в лог (персональные данные покупателя).
-_PII_KEYS = {"customer", "email", "phone", "full_name", "inn"}
-
-
-def _scrub(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {k: ("***" if k in _PII_KEYS else _scrub(v)) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_scrub(v) for v in value]
-    return value
+logger = logging.getLogger("mcp")
 
 
 class YooKassaMCPError(RuntimeError):
-    """Сервер вернул ошибку инструмента (например, неверные параметры)."""
+    pass
 
 
 class YooKassaMCP:
-    def __init__(self, url: str | None = None, token: str | None = None, timeout: float = 20.0):
-        self.url = url or config.YOOKASSA_MCP_URL
-        self.token = token or config.YOOKASSA_MCP_TOKEN
-        self.timeout = timeout
-        self._stack: AsyncExitStack | None = None
-        self._session: ClientSession | None = None
-        self._lock = asyncio.Lock()
+    def __init__(self, url: str | None = None, token: str | None = None, timeout: float = 20):
+        self._token = (token if token is not None else config.YOOKASSA_MCP_TOKEN).strip()
+        self._url = url or config.YOOKASSA_MCP_URL
+        self._timeout = timeout
+        self._schemas = {}
 
-    async def _open_streams(self, stack: AsyncExitStack):
-        headers = {"Authorization": f"Bearer {self.token}"}
-        try:  # mcp >= 1.24 / 2.x
-            from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+    @asynccontextmanager
+    async def _session(self):
+        if not self._token:
+            raise YooKassaMCPError("YOOKASSA_MCP_TOKEN не задан в .env")
+        try:
+            import httpx
+            from mcp import ClientSession
+            from mcp.client.streamable_http import streamable_http_client
+        except ModuleNotFoundError:
+            raise YooKassaMCPError("Установи зависимости: python -m pip install -r requirements.txt") from None
 
-            http = await stack.enter_async_context(create_mcp_http_client(headers=headers))
-            streams = await stack.enter_async_context(streamable_http_client(self.url, http_client=http))
-        except ImportError:  # старые версии SDK
-            from mcp.client.streamable_http import streamablehttp_client
-
-            streams = await stack.enter_async_context(streamablehttp_client(self.url, headers=headers))
-        return streams[0], streams[1]
-
-    async def connect(self) -> None:
-        if self._session is not None:
-            return
-        if not self.token:
-            raise RuntimeError("YOOKASSA_MCP_TOKEN не задан в .env")
-        stack = AsyncExitStack()
-        read, write = await self._open_streams(stack)
-        session = await stack.enter_async_context(ClientSession(read, write))
-        await session.initialize()
-        self._stack, self._session = stack, session
-
-    async def close(self) -> None:
-        if self._stack:
-            await self._stack.aclose()
-        self._stack, self._session = None, None
+        headers = {"Authorization": f"Bearer {self._token}"}
+        async with httpx.AsyncClient(headers=headers, timeout=self._timeout) as http:
+            async with streamable_http_client(self._url, http_client=http) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    yield session
 
     async def list_tools(self) -> list[str]:
-        await self.connect()
-        tools = await self._session.list_tools()
-        self._schemas = {t.name: (t.inputSchema or {}) for t in tools.tools}
-        return [t.name for t in tools.tools]
+        return list(await self.tool_schemas())
 
     async def params_of(self, tool: str) -> set[str]:
-        """Имена параметров инструмента из tools/list — чтобы не слать серверу лишнего."""
-        if not getattr(self, "_schemas", None):
-            await self.list_tools()
-        return set(self._schemas.get(tool, {}).get("properties", {}))
+        schemas = self._schemas or await self.tool_schemas()
+        if tool not in schemas:
+            raise YooKassaMCPError(f"{tool}: инструмент отсутствует на сервере")
+        return set(schemas[tool].get("properties", {}))
 
-    async def call(self, tool: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Вызвать инструмент и вернуть ответ как dict. Одна попытка переподключения при обрыве."""
-        args = args or {}
-        async with self._lock:
-            started = time.monotonic()
-            for attempt in (1, 2):
-                try:
-                    await self.connect()
-                    result = await asyncio.wait_for(self._session.call_tool(tool, args), self.timeout)
-                    break
-                except (ConnectionError, OSError, asyncio.TimeoutError) as exc:
-                    await self.close()
-                    if attempt == 2:
-                        self._log(tool, args, "transport_error", started, str(exc))
-                        raise
-            data = _parse_result(result)
-            status = "error" if getattr(result, "isError", False) else data.get("status", "ok")
-            self._log(tool, args, status, started)
-            if getattr(result, "isError", False):
-                raise YooKassaMCPError(json.dumps(data, ensure_ascii=False)[:500])
-            return data
+    async def tool_schemas(self) -> dict[str, dict]:
+        try:
+            async with asyncio.timeout(self._timeout), self._session() as session:
+                self._schemas = await self._discover(session)
+                return self._schemas
+        except YooKassaMCPError:
+            raise
+        except Exception as exc:
+            raise YooKassaMCPError(f"tools/list: {type(exc).__name__}") from None
 
     @staticmethod
-    def _log(tool: str, args: dict, status: str, started: float, error: str = "") -> None:
-        ms = int((time.monotonic() - started) * 1000)
-        log.info(
-            json.dumps(
-                {"tool": tool, "args": _scrub(args), "status": status, "ms": ms, "error": error},
-                ensure_ascii=False,
+    async def _discover(session) -> dict[str, dict]:
+        from mcp.types import PaginatedRequestParams
+
+        tools = {}
+        result = await session.list_tools()
+        while True:
+            tools.update({tool.name: tool.inputSchema for tool in result.tools})
+            if not result.nextCursor:
+                return tools
+            result = await session.list_tools(
+                params=PaginatedRequestParams(cursor=result.nextCursor),
             )
-        )
+
+    async def call(self, tool: str, args: dict | None = None) -> dict:
+        started = monotonic()
+        try:
+            async with asyncio.timeout(self._timeout), self._session() as session:
+                # Discover output schemas before sending a payment operation.
+                self._schemas = await self._discover(session)
+                if tool not in self._schemas:
+                    raise YooKassaMCPError(f"{tool}: инструмент отсутствует на сервере")
+                result = await session.call_tool(tool, args or {})
+                if result.isError:
+                    raise YooKassaMCPError(f"{tool}: MCP вернул ошибку")
+                if isinstance(result.structuredContent, dict):
+                    data = result.structuredContent
+                else:
+                    blocks = [block.text for block in result.content if block.type == "text"]
+                    data = json.loads(blocks[0]) if len(blocks) == 1 else None
+                if not isinstance(data, dict):
+                    raise YooKassaMCPError(f"{tool}: ожидался JSON-объект")
+        except Exception as exc:
+            logger.warning("%s failed in %.2fs", tool, monotonic() - started)
+            if isinstance(exc, YooKassaMCPError):
+                raise
+            raise YooKassaMCPError(f"{tool}: {type(exc).__name__}") from None
+        logger.info("%s %s %.2fs", tool, data.get("status", "ok"), monotonic() - started)
+        return data
 
 
-def _parse_result(result: Any) -> dict[str, Any]:
-    """Достаём JSON из ответа MCP: structuredContent или первый текстовый блок."""
-    structured = getattr(result, "structuredContent", None)
-    if isinstance(structured, dict):
-        return structured
-    for block in getattr(result, "content", None) or []:
-        text = getattr(block, "text", None)
-        if text:
-            try:
-                parsed = json.loads(text)
-                return parsed if isinstance(parsed, dict) else {"items": parsed}
-            except json.JSONDecodeError:
-                return {"text": text}
-    return {}
-
-
-# Общий экземпляр на процесс.
 yk = YooKassaMCP()
 
 
 async def _smoke() -> None:
-    """python -m agent.yk_mcp — проверить подключение и список инструментов."""
-    print(await yk.list_tools())
-    await yk.close()
+    print(json.dumps(await yk.tool_schemas(), ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":
-    asyncio.run(_smoke())
+    try:
+        asyncio.run(_smoke())
+    except YooKassaMCPError as exc:
+        raise SystemExit(str(exc)) from None

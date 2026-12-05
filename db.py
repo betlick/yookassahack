@@ -131,6 +131,25 @@ def orders_by_status(*statuses: str) -> list[dict[str, Any]]:
         return [_order(r) for r in rows]
 
 
+def reserve_payment(order: dict[str, Any], save_card: bool) -> bool:
+    """Резервирует оплату для неизменённой корзины, если у гостя нет другого ожидания."""
+    with _conn() as c:
+        return c.execute(
+            """
+            UPDATE orders
+               SET status = 'awaiting_payment', save_card = ?
+             WHERE id = ? AND tg_id = ? AND status = 'draft' AND payment_id IS NULL
+               AND total = ? AND pickup_time IS ? AND json(items_json) = json(?)
+               AND NOT EXISTS (
+                   SELECT 1 FROM orders AS active
+                    WHERE active.tg_id = ? AND active.status = 'awaiting_payment'
+               )
+            """,
+            (int(save_card), order["id"], order["tg_id"], order["total"],
+             order["pickup_time"], json.dumps(order["items"], ensure_ascii=False), order["tg_id"]),
+        ).rowcount == 1
+
+
 def set_status(order_id: int, status: str, expected: tuple[str, ...] | None = None, **fields: Any) -> bool:
     """Смена статуса. expected — из каких статусов разрешён переход (защита от гонок)."""
     sets = ", ".join(["status = ?"] + [f"{k} = ?" for k in fields])

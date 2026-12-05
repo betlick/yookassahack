@@ -8,8 +8,8 @@
 
 ```
 Гость (Telegram) ──► ИИ-агент (LLM + инструменты) ──► MCP ЮKassa  https://mcp.yookassa.ru/hackathon
-        ▲                    │                              create_payment · get_payment · get_payments_list
-        │                    ├─ меню и корзина (код)         create_refund · get_refunds_list · get_receipts
+        ▲                    │                              create_payment · get_payment · get_payments
+        │                    ├─ меню и корзина (код)         create_refund · get_refunds · get_receipts
         │                    └─ чек 54-ФЗ из корзины (код)
         │
    поллер статусов ── succeeded ──► чат бариста
@@ -22,10 +22,10 @@
 | Оплата заказа | `create_payment` (с `receipt`) → `get_payment` до `succeeded` |
 | Запомнить карту | `create_payment` с `save_payment_method: optional` → `payment_method_id` из `get_payment` |
 | «Как обычно» | `create_payment` с `payment_method_id` и `receipt` |
-| Отмена / нет позиции | `get_payment` → `get_refunds_list` (остаток) → `create_refund` с чеком возврата |
+| Отмена / нет позиции | `get_payment` → `get_refunds` (остаток) → `create_refund` с чеком возврата |
 | Чек для гостя | `get_receipts` по `payment_id` |
-| Отчёт владельцу | `get_payments_list`, `get_refunds_list` |
-| Защита от дублей | `get_payments_list` по `order_id` перед повторным созданием |
+| Отчёт владельцу | `get_payments`, `get_refunds` |
+| Защита от дублей | `get_payments` по описанию заказа для сверки неизвестного исхода |
 
 ## Структура
 
@@ -52,7 +52,7 @@ tests/          тесты без сети
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env          # заполнить токены
-python -m agent.yk_mcp        # проверка: список инструментов MCP
+python -m agent list-tools    # список инструментов и их схемы
 pytest                        # тесты меню и чека
 python -m bot.main            # бот
 ```

@@ -10,6 +10,7 @@ from typing import Awaitable, Callable
 
 import config
 import db
+from agent.payments import validate_payment
 from agent.yk_mcp import yk
 
 log = logging.getLogger(__name__)
@@ -22,7 +23,8 @@ async def check_once(on_paid: Callback, on_failed: Callback) -> None:
         if not order["payment_id"]:
             continue
         try:
-            payment = await yk.call("get_payment", {"payment_id": order["payment_id"]})
+            payment = await yk.call("get_payment", {"id": order["payment_id"]})
+            validate_payment(payment, order)
         except Exception:
             log.exception("get_payment failed for order %s", order["id"])
             continue
