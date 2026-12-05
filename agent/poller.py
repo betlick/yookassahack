@@ -10,7 +10,7 @@ from typing import Awaitable, Callable
 
 import config
 import db
-from agent.payments import validate_payment
+from agent.payments import reconcile_pending_refunds, validate_payment
 from agent.yk_mcp import yk
 
 log = logging.getLogger(__name__)
@@ -53,6 +53,7 @@ async def run(on_paid: Callback, on_failed: Callback) -> None:
     while True:
         try:
             await check_once(on_paid, on_failed)
+            await reconcile_pending_refunds()
         except Exception:
             log.exception("poller iteration failed")
         await asyncio.sleep(config.POLL_INTERVAL_SECONDS)

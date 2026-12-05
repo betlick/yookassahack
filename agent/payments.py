@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -16,6 +17,7 @@ from agent.receipt import build_receipt
 from agent.yk_mcp import YooKassaMCPError, yk
 
 log = logging.getLogger(__name__)
+_refund_lock = asyncio.Lock()
 
 
 class PaymentError(RuntimeError):
@@ -156,12 +158,47 @@ async def charge_usual(tg_id: int, order_id: int) -> PaymentLink:
     return await _start_payment(order, guest, False, payment_method_id=guest["payment_method_id"])
 
 
+async def _list_refunds(payment_id: str) -> list[dict[str, Any]]:
+    refunds = []
+    filters = {"payment_id": payment_id}
+    seen = set()
+    while True:
+        page = await yk.call("get_refunds", filters)
+        refunds.extend(page["items"])
+        cursor = page.get("next_cursor")
+        if not cursor:
+            return refunds
+        if cursor in seen:
+            raise PaymentError("ЮKassa повторила страницу возвратов")
+        seen.add(cursor)
+        filters = {"payment_id": payment_id, "cursor": cursor}
+
+
+def _confirmed_refunds(refunds: list[dict[str, Any]]) -> Decimal:
+    return sum((Decimal(r["amount"]["value"]) for r in refunds if r["status"] == "succeeded"), Decimal(0))
+
+
+async def reconcile_pending_refunds() -> None:
+    for order in db.orders_with_pending_refunds():
+        try:
+            refunds = await _list_refunds(order["payment_id"])
+            statuses = {r["id"]: r["status"] for r in refunds if r["status"] in {"succeeded", "canceled"}}
+            db.reconcile_refunds(order["id"], statuses, _confirmed_refunds(refunds))
+        except Exception:
+            log.exception("Refund reconciliation failed for order %s", order["id"])
+
+
 async def refund_order(order_id: int, item_ids: list[str] | None = None, reason: str = "") -> dict[str, Any]:
     """Полный (item_ids=None) или частичный возврат с чеком возврата."""
+    async with _refund_lock:
+        return await _refund_order(order_id, item_ids, reason)
+
+
+async def _refund_order(order_id: int, item_ids: list[str] | None, reason: str) -> dict[str, Any]:
     order = db.get_order(order_id)
     if order is None or not order["payment_id"]:
         raise PaymentError("Заказ не найден или не оплачен")
-    if order["status"] not in ("paid", "preparing", "ready", "partially_refunded"):
+    if order["status"] not in db.REFUNDABLE_ORDER_STATES:
         raise PaymentError("Возврат по этому заказу недоступен")
 
     payment = await yk.call("get_payment", {"id": order["payment_id"]})
@@ -169,10 +206,12 @@ async def refund_order(order_id: int, item_ids: list[str] | None = None, reason:
     if payment.get("status") != "succeeded":
         raise PaymentError("Платёж ещё не завершён")
 
-    refunded = await yk.call("get_refunds", {"payment_id": order["payment_id"]})
-    already = sum(
-        Decimal(r["amount"]["value"]) for r in refunded.get("items", []) if r.get("status") != "canceled"
-    )
+    if any(r["status"] == "pending" for r in db.refunds_for(order_id)):
+        raise PaymentError("У заказа уже есть возврат в обработке")
+    refunds = await _list_refunds(order["payment_id"])
+    if any(r["status"] == "pending" for r in refunds):
+        raise PaymentError("У заказа уже есть возврат в обработке")
+    already = _confirmed_refunds(refunds)
 
     lines = order["items"] if item_ids is None else [l for l in order["items"] if l["item_id"] in item_ids]
     if not lines:
@@ -191,9 +230,11 @@ async def refund_order(order_id: int, item_ids: list[str] | None = None, reason:
             "receipt": build_receipt(lines, guest, amount),
         },
     )
-    db.add_refund(order_id, data["id"], amount, lines, data.get("status", "pending"))
-    full = already + Decimal(amount) == Decimal(order["total"])
-    db.set_status(order_id, "refunded" if full else "partially_refunded")
+    status = data.get("status")
+    if status not in {"pending", "succeeded", "canceled"}:
+        raise PaymentError("Неизвестный статус возврата ЮKassa")
+    confirmed = already + Decimal(amount) if status == "succeeded" else already
+    db.add_refund(order_id, data["id"], amount, lines, status, confirmed)
     return data
 
 

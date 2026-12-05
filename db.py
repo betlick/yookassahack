@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any
 
 import config
@@ -164,12 +165,50 @@ def set_status(order_id: int, status: str, expected: tuple[str, ...] | None = No
 
 # --- возвраты --------------------------------------------------------------
 
-def add_refund(order_id: int, refund_id: str, amount: str, items: list[dict], status: str) -> None:
+REFUNDABLE_ORDER_STATES = ("paid", "preparing", "ready", "partially_refunded")
+
+
+def _apply_confirmed_refunds(conn: sqlite3.Connection, order_id: int, confirmed: Decimal) -> None:
+    if confirmed <= 0:
+        return
+    order = conn.execute("SELECT total FROM orders WHERE id = ?", (order_id,)).fetchone()
+    status = "refunded" if confirmed >= Decimal(order["total"]) else "partially_refunded"
+    conn.execute(
+        """UPDATE orders SET status = ? WHERE id = ?
+           AND status IN ('paid', 'preparing', 'ready', 'partially_refunded')""",
+        (status, order_id),
+    )
+
+
+def add_refund(
+    order_id: int, refund_id: str, amount: str, items: list[dict], status: str, confirmed: Decimal,
+) -> None:
     with _conn() as c:
         c.execute(
             "INSERT INTO refunds(order_id, refund_id, amount, items_json, status, created_at) VALUES (?,?,?,?,?,?)",
             (order_id, refund_id, amount, json.dumps(items, ensure_ascii=False), status, now()),
         )
+        _apply_confirmed_refunds(c, order_id, confirmed)
+
+
+def orders_with_pending_refunds() -> list[dict[str, Any]]:
+    with _conn() as c:
+        rows = c.execute(
+            """SELECT DISTINCT orders.id, orders.payment_id
+               FROM orders JOIN refunds ON refunds.order_id = orders.id
+               WHERE refunds.status = 'pending' AND orders.payment_id IS NOT NULL"""
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+def reconcile_refunds(order_id: int, statuses: dict[str, str], confirmed: Decimal) -> None:
+    with _conn() as c:
+        c.executemany(
+            """UPDATE refunds SET status = ?
+               WHERE order_id = ? AND refund_id = ? AND status = 'pending'""",
+            [(status, order_id, refund_id) for refund_id, status in statuses.items()],
+        )
+        _apply_confirmed_refunds(c, order_id, confirmed)
 
 
 def refunds_for(order_id: int) -> list[dict[str, Any]]:
